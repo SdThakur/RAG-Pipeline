@@ -113,6 +113,3 @@ rag_mvp/
 - If the embedding model can’t be downloaded, the app falls back to a deterministic local embedder.
 - The root URL redirects to `/docs`.
 
-## Next steps
-
-The next useful upgrades would be persistent chat history, auth, background ingestion jobs, and a production database layer.

@@ -1,36 +1,88 @@
 """
 Document management endpoints: upload (ingest), list, and delete.
 
-For this MVP, only PDF upload is supported. Files are saved to a local
-upload directory and processed synchronously (parse -> chunk -> embed ->
-index). The recommended production architecture moves this to a background
-worker queue (Celery/RQ) so large uploads don't block the request.
+Uploads are accepted asynchronously — the file is saved and validated
+synchronously, then the parse/chunk/embed/index pipeline runs in the
+background via FastAPI's ``BackgroundTasks``.  Callers receive an
+immediate ``202 Accepted`` and can poll ``GET /documents/{id}/status``
+to track progress.
+
+Supports multi-format ingestion: PDF, DOCX, TXT, MD, CSV, JSON, LOG, etc.
 """
 
 import logging
-import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, status
 
 from app.config import settings
-from app.models import DocumentInfo, DocumentSummary, UploadResponse
-from app.rag.pipeline import IngestionError, ingest_pdf, remove_document
+from app.models import (
+    DocumentInfo,
+    DocumentSummary,
+    IngestionTask,
+    UploadAcceptedResponse,
+)
+from app.rag.parsers import SUPPORTED_EXTENSIONS
+from app.rag.pipeline import IngestionError, ingest_document, remove_document
 from app.rag.vectorstore import get_collection, list_document_ids
+from app.tasks import task_manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
-@router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
-async def upload_document(file: UploadFile = File(...)):
-    if file.content_type not in ("application/pdf", "application/x-pdf") and not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported in this MVP")
+# ------------------------------------------------------------------
+# Background worker
+# ------------------------------------------------------------------
+
+def _run_ingestion(dest_path: Path, filename: str, document_id: str) -> None:
+    """Execute the full ingestion pipeline in a background thread.
+
+    Updates the task manager with progress and final status.
+    """
+    task_manager.update_status(document_id, "processing")
+    try:
+        result = ingest_document(dest_path, original_filename=filename, document_id=document_id)
+        task_manager.update_status(
+            document_id,
+            "completed",
+            result={
+                "document_id": document_id,
+                "filename": filename,
+                "page_count": result["page_count"],
+                "chunk_count": result["chunk_count"],
+            },
+        )
+    except IngestionError as exc:
+        dest_path.unlink(missing_ok=True)
+        logger.error("Ingestion failed for %s: %s", filename, exc)
+        task_manager.update_status(document_id, "failed", error=str(exc))
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        logger.exception("Unexpected error ingesting %s", filename)
+        task_manager.update_status(document_id, "failed", error="Failed to process document")
+
+
+# ------------------------------------------------------------------
+# Endpoints
+# ------------------------------------------------------------------
+
+@router.post("/upload", response_model=UploadAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
+async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+    filename = file.filename or ""
+    ext = Path(filename).suffix.lower()
+
+    if ext not in SUPPORTED_EXTENSIONS:
+        supported = ", ".join(sorted(SUPPORTED_EXTENSIONS.keys()))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format '{ext}'. Supported formats: {supported}",
+        )
 
     document_id = str(uuid.uuid4())
-    dest_path: Path = settings.upload_dir / f"{document_id}.pdf"
+    dest_path: Path = settings.upload_dir / f"{document_id}{ext}"
 
     size = 0
     max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -50,25 +102,23 @@ async def upload_document(file: UploadFile = File(...)):
     finally:
         await file.close()
 
-    try:
-        result = ingest_pdf(dest_path, original_filename=file.filename, document_id=document_id)
-    except IngestionError as exc:
-        dest_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        dest_path.unlink(missing_ok=True)
-        logger.exception("Unexpected error ingesting %s", file.filename)
-        raise HTTPException(status_code=500, detail="Failed to process document") from exc
+    task_manager.create_task(document_id, filename)
+    background_tasks.add_task(_run_ingestion, dest_path, filename, document_id)
 
-    return UploadResponse(
-        status="indexed",
-        document=DocumentSummary(
-            document_id=result["document_id"],
-            filename=result["filename"],
-            page_count=result["page_count"],
-            chunk_count=result["chunk_count"],
-        ),
+    return UploadAcceptedResponse(
+        status="accepted",
+        document_id=document_id,
+        message="Document upload accepted. Poll GET /documents/{document_id}/status for progress.",
     )
+
+
+@router.get("/{document_id}/status", response_model=IngestionTask)
+async def get_document_status(document_id: str):
+    """Return the current ingestion status for a document."""
+    task = task_manager.get_task(document_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="No ingestion task found for this document")
+    return IngestionTask(**task)
 
 
 @router.get("", response_model=list[DocumentInfo])
@@ -94,8 +144,8 @@ async def delete_document_endpoint(document_id: str):
 
     deleted_chunks = remove_document(document_id)
 
-    # Remove the stored file if present (best-effort).
-    file_path = settings.upload_dir / f"{document_id}.pdf"
-    file_path.unlink(missing_ok=True)
+    # Remove stored files matching this document ID (best-effort).
+    for file_path in settings.upload_dir.glob(f"{document_id}.*"):
+        file_path.unlink(missing_ok=True)
 
     return {"status": "deleted", "document_id": document_id, "chunks_removed": deleted_chunks}

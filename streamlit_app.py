@@ -74,6 +74,29 @@ def _request_json(method: str, path: str, timeout: int, json=None, files=None):
     return None
 
 
+def _poll_ingestion_status(document_id: str):
+    """Poll the ingestion status endpoint until the task completes or fails.
+
+    Returns the final task dict, or ``None`` on network error.
+    """
+    placeholder = st.empty()
+    while True:
+        task = api_get(f"/documents/{document_id}/status")
+        if task is None:
+            return None
+
+        status = task.get("status")
+        if status == "completed":
+            placeholder.empty()
+            return task
+        if status == "failed":
+            placeholder.empty()
+            return task
+
+        placeholder.info(f"Ingesting document… (status: {status})")
+        time.sleep(2)
+
+
 # ----------------------------------------------------------------------
 # Sidebar: status + document management
 # ----------------------------------------------------------------------
@@ -99,18 +122,28 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Upload a document")
-    uploaded_file = st.file_uploader("PDF file", type=["pdf"])
+    uploaded_file = st.file_uploader("Document file (PDF, DOCX, TXT, MD)", type=["pdf", "docx", "txt", "md"])
     if uploaded_file is not None:
         if st.button("Upload & Index", type="primary", use_container_width=True):
-            with st.spinner("Parsing, chunking, embedding, and indexing..."):
+            with st.spinner("Uploading…"):
                 result = api_post(
                     "/documents/upload",
-                    files={"file": (uploaded_file.name, uploaded_file.getvalue(), "application/pdf")},
+                    files={"file": (uploaded_file.name, uploaded_file.getvalue(), "application/octet-stream")},
                 )
             if result:
-                doc = result["document"]
-                st.success(f"Indexed '{doc['filename']}' — {doc['page_count']} pages, {doc['chunk_count']} chunks")
-                st.rerun()
+                document_id = result["document_id"]
+                task = _poll_ingestion_status(document_id)
+                if task is not None:
+                    if task["status"] == "completed":
+                        res = task.get("result") or {}
+                        st.success(
+                            f"Indexed '{task['filename']}' — "
+                            f"{res.get('page_count', '?')} pages, "
+                            f"{res.get('chunk_count', '?')} chunks"
+                        )
+                        st.rerun()
+                    else:
+                        st.error(f"Ingestion failed: {task.get('error', 'unknown error')}")
 
     st.divider()
     st.subheader("Indexed documents")

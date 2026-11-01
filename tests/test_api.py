@@ -12,25 +12,42 @@ def test_stats_empty(client):
     assert data["documents_indexed"] == 0
 
 
-def test_upload_rejects_non_pdf(client):
+def test_upload_rejects_unsupported_format(client):
     resp = client.post(
         "/documents/upload",
-        files={"file": ("notes.txt", b"hello world", "text/plain")},
+        files={"file": ("program.exe", b"\x00\x01test", "application/octet-stream")},
     )
     assert resp.status_code == 400
 
 
+def test_upload_text_file_accepted(client):
+    resp = client.post(
+        "/documents/upload",
+        files={"file": ("notes.txt", b"This is a supported text document.", "text/plain")},
+    )
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "accepted"
+
+
 def test_upload_list_search_chat_delete_flow(client, sample_pdf_bytes):
-    # Upload
+    # Upload (async returns 202)
     resp = client.post(
         "/documents/upload",
         files={"file": ("policy.pdf", sample_pdf_bytes, "application/pdf")},
     )
-    assert resp.status_code == 201
-    doc = resp.json()["document"]
-    document_id = doc["document_id"]
-    assert doc["page_count"] == 2
-    assert doc["chunk_count"] >= 1
+    assert resp.status_code == 202
+    upload_data = resp.json()
+    document_id = upload_data["document_id"]
+    assert upload_data["status"] == "accepted"
+
+    # Status check
+    status_resp = client.get(f"/documents/{document_id}/status")
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()
+    assert status_data["status"] == "completed"
+    assert status_data["result"]["page_count"] == 2
+    assert status_data["result"]["chunk_count"] >= 1
+    chunk_count = status_data["result"]["chunk_count"]
 
     # List
     resp = client.get("/documents")
@@ -56,7 +73,7 @@ def test_upload_list_search_chat_delete_flow(client, sample_pdf_bytes):
     # Delete
     resp = client.delete(f"/documents/{document_id}")
     assert resp.status_code == 200
-    assert resp.json()["chunks_removed"] == doc["chunk_count"]
+    assert resp.json()["chunks_removed"] == chunk_count
 
     # Confirm gone
     resp = client.get("/documents")

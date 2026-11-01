@@ -25,6 +25,7 @@ def isolated_settings(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config.settings, "chroma_dir", chroma_dir)
     monkeypatch.setattr(config.settings, "upload_dir", upload_dir)
+    monkeypatch.setattr(config.settings, "gemini_api_key", None)
 
     # Reset cached vector store so the new paths take effect.
     from app.rag import vectorstore
@@ -74,3 +75,4 @@ def sample_pdf_bytes() -> bytes:
 
     c.save()
     return buf.getvalue()
+

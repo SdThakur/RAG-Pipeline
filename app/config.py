@@ -13,7 +13,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=BASE_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # --- Storage paths ---
     upload_dir: Path = BASE_DIR / "uploaded_docs"
@@ -30,6 +34,7 @@ class Settings(BaseSettings):
     # --- Retrieval ---
     top_k: int = 4
     similarity_threshold: float = 0.0  # cosine similarity floor (0 disables filtering)
+    enable_hybrid_search: bool = True  # combine dense vectors + BM25 keyword search via RRF
 
     # --- Vector store ---
     collection_name: str = "documents"

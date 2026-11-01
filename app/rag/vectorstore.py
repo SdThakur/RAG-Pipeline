@@ -2,12 +2,17 @@
 Persistent local vector store used by the RAG MVP.
 
 This keeps the same public surface as the previous Chroma-backed version,
-but stores chunks in a JSON file and performs cosine similarity search in
-pure Python so the project installs cleanly on Windows and Python 3.13.
+but stores chunks in a SQLite database and performs cosine similarity search
+via batch NumPy (matrix multiplication) so the project installs cleanly on
+Windows and Python 3.13.
+
+Supports hybrid search (dense embeddings + BM25 keyword search combined via
+Reciprocal Rank Fusion).
 """
 
 import json
 import logging
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from app.config import settings
+from app.rag.bm25 import BM25Index, reciprocal_rank_fusion
 from app.rag.chunking import Chunk
 from app.rag.embeddings import embed_query, embed_texts
 
@@ -24,6 +30,10 @@ _collection = None
 
 
 def _store_path() -> Path:
+    return settings.chroma_dir / f"{settings.collection_name}.db"
+
+
+def _legacy_json_path() -> Path:
     return settings.chroma_dir / f"{settings.collection_name}.json"
 
 
@@ -35,122 +45,217 @@ def _normalize_vector(values: list[float]) -> list[float]:
     return vector.tolist()
 
 
-class LocalVectorCollection:
-    def __init__(self, path: Path):
+class SQLiteVectorStore:
+    """SQLite-backed vector store with batch NumPy cosine-similarity search."""
+
+    _CREATE_TABLE = """
+        CREATE TABLE IF NOT EXISTS chunks (
+            id        TEXT PRIMARY KEY,
+            document  TEXT NOT NULL,
+            metadata  TEXT NOT NULL,
+            embedding BLOB NOT NULL
+        )
+    """
+
+    def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
-        self._records: dict[str, dict[str, Any]] = {}
-        self._load()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute(self._CREATE_TABLE)
+        self._conn.commit()
+        self._maybe_migrate_json()
 
-    def _load(self) -> None:
+    # ------------------------------------------------------------------
+    # Migration from legacy JSON store
+    # ------------------------------------------------------------------
+    def _maybe_migrate_json(self) -> None:
+        json_path = _legacy_json_path()
+        if not json_path.exists():
+            return
+        if self.count() > 0:
+            return
+
+        try:
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.warning(
+                "Failed to read legacy JSON store at %s; skipping migration",
+                json_path,
+                exc_info=True,
+            )
+            return
+
+        records = payload.get("records", [])
+        if not records:
+            return
+
+        logger.info("Migrating %d records from JSON store to SQLite …", len(records))
         with self._lock:
-            if not self.path.exists():
-                self._records = {}
-                return
-
-            try:
-                payload = json.loads(self.path.read_text(encoding="utf-8"))
-            except Exception:
-                logger.warning("Failed to load vector store from %s; starting empty", self.path, exc_info=True)
-                self._records = {}
-                return
-
-            records: dict[str, dict[str, Any]] = {}
-            for item in payload.get("records", []):
+            cur = self._conn.cursor()
+            for item in records:
                 record_id = item.get("id")
                 if not record_id:
                     continue
-                records[str(record_id)] = {
-                    "id": str(record_id),
-                    "document": item.get("document", ""),
-                    "metadata": item.get("metadata", {}),
-                    "embedding": item.get("embedding", []),
-                }
-            self._records = records
+                embedding = _normalize_vector(item.get("embedding", []))
+                emb_blob = np.asarray(embedding, dtype=np.float64).tobytes()
+                meta_json = json.dumps(item.get("metadata", {}), ensure_ascii=True)
+                cur.execute(
+                    "INSERT OR IGNORE INTO chunks (id, document, metadata, embedding) VALUES (?, ?, ?, ?)",
+                    (str(record_id), item.get("document", ""), meta_json, emb_blob),
+                )
+            self._conn.commit()
+        logger.info("Migration complete — %d chunks now in SQLite", self.count())
 
-    def _save(self) -> None:
+    # ------------------------------------------------------------------
+    # Public interface (same signatures as LocalVectorCollection)
+    # ------------------------------------------------------------------
+    def add(
+        self,
+        ids: list[str],
+        embeddings: list[list[float]],
+        documents: list[str],
+        metadatas: list[dict[str, Any]],
+    ) -> None:
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"records": list(self._records.values())}
-            self.path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
-
-    def add(self, ids: list[str], embeddings: list[list[float]], documents: list[str], metadatas: list[dict[str, Any]]):
-        with self._lock:
-            for record_id, embedding, document, metadata in zip(ids, embeddings, documents, metadatas):
-                self._records[str(record_id)] = {
-                    "id": str(record_id),
-                    "document": document,
-                    "metadata": metadata,
-                    "embedding": _normalize_vector(embedding),
-                }
-            self._save()
+            cur = self._conn.cursor()
+            for record_id, embedding, document, metadata in zip(
+                ids, embeddings, documents, metadatas
+            ):
+                norm_emb = _normalize_vector(embedding)
+                emb_blob = np.asarray(norm_emb, dtype=np.float64).tobytes()
+                meta_json = json.dumps(metadata, ensure_ascii=True)
+                cur.execute(
+                    "INSERT OR REPLACE INTO chunks (id, document, metadata, embedding) VALUES (?, ?, ?, ?)",
+                    (str(record_id), document, meta_json, emb_blob),
+                )
+            self._conn.commit()
 
     def count(self) -> int:
         with self._lock:
-            return len(self._records)
+            row = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+            return row[0] if row else 0
 
-    def get(self, where: dict[str, Any] | None = None, include: list[str] | None = None):
+    def get(
+        self,
+        where: dict[str, Any] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
         include = include or []
         with self._lock:
-            items = self._filtered_records(where)
-            result: dict[str, Any] = {"ids": [item["id"] for item in items]}
+            rows = self._select_rows(where)
+            result: dict[str, Any] = {"ids": [r[0] for r in rows]}
             if "documents" in include:
-                result["documents"] = [item["document"] for item in items]
+                result["documents"] = [r[1] for r in rows]
             if "metadatas" in include or not include:
-                result["metadatas"] = [item["metadata"] for item in items]
+                result["metadatas"] = [json.loads(r[2]) for r in rows]
             if "embeddings" in include:
-                result["embeddings"] = [item["embedding"] for item in items]
+                result["embeddings"] = [
+                    np.frombuffer(r[3], dtype=np.float64).tolist() for r in rows
+                ]
             return result
 
-    def delete(self, ids: list[str] | None = None):
+    def delete(self, ids: list[str] | None = None) -> None:
         if not ids:
             return
         with self._lock:
-            for record_id in ids:
-                self._records.pop(str(record_id), None)
-            self._save()
+            placeholders = ",".join("?" for _ in ids)
+            self._conn.execute(
+                f"DELETE FROM chunks WHERE id IN ({placeholders})",
+                [str(i) for i in ids],
+            )
+            self._conn.commit()
 
-    def query(self, query_embeddings: list[list[float]], n_results: int, where: dict[str, Any] | None = None, include: list[str] | None = None):
+    def query(
+        self,
+        query_embeddings: list[list[float]],
+        n_results: int,
+        where: dict[str, Any] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
         include = include or []
         with self._lock:
-            candidates = self._filtered_records(where)
-            if not candidates:
-                return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+            rows = self._select_rows(where)
+            if not rows:
+                return {
+                    "ids": [[]],
+                    "documents": [[]],
+                    "metadatas": [[]],
+                    "distances": [[]],
+                }
 
             query_vector = np.asarray(query_embeddings[0], dtype=np.float64)
             query_norm = np.linalg.norm(query_vector)
             if query_norm > 0:
                 query_vector = query_vector / query_norm
 
-            scored: list[tuple[float, dict[str, Any]]] = []
-            for item in candidates:
-                embedding = np.asarray(item["embedding"], dtype=np.float64)
-                score = float(np.dot(query_vector, embedding))
-                scored.append((score, item))
+            dim = query_vector.shape[0]
+            n = len(rows)
+            emb_matrix = np.empty((n, dim), dtype=np.float64)
+            for i, row in enumerate(rows):
+                emb_matrix[i] = np.frombuffer(row[3], dtype=np.float64)
 
-            scored.sort(key=lambda pair: pair[0], reverse=True)
-            selected = scored[:n_results]
+            scores = emb_matrix @ query_vector  # batch cosine similarity
 
-            docs = [item["document"] for _, item in selected] if "documents" in include else []
-            metas = [item["metadata"] for _, item in selected] if "metadatas" in include else []
-            distances = [1.0 - score for score, _ in selected] if "distances" in include else []
-            ids = [item["id"] for _, item in selected]
-            return {"ids": [ids], "documents": [docs], "metadatas": [metas], "distances": [distances]}
+            if n_results < n:
+                top_indices = np.argpartition(scores, -n_results)[-n_results:]
+                top_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
+            else:
+                top_indices = np.argsort(scores)[::-1]
 
-    def _filtered_records(self, where: dict[str, Any] | None):
-        records = list(self._records.values())
-        if not where:
-            return records
+            sel_rows = [rows[i] for i in top_indices]
+            sel_scores = scores[top_indices]
 
-        document_filter = where.get("document_id")
-        if isinstance(document_filter, dict) and "$in" in document_filter:
-            allowed = set(document_filter.get("$in", []))
-            return [item for item in records if item.get("metadata", {}).get("document_id") in allowed]
+            ids = [r[0] for r in sel_rows]
+            docs = (
+                [r[1] for r in sel_rows] if "documents" in include else []
+            )
+            metas = (
+                [json.loads(r[2]) for r in sel_rows] if "metadatas" in include else []
+            )
+            distances = (
+                [float(1.0 - s) for s in sel_scores]
+                if "distances" in include
+                else []
+            )
 
-        if isinstance(document_filter, str):
-            return [item for item in records if item.get("metadata", {}).get("document_id") == document_filter]
+            return {
+                "ids": [ids],
+                "documents": [docs],
+                "metadatas": [metas],
+                "distances": [distances],
+            }
 
-        return records
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+    def _select_rows(
+        self, where: dict[str, Any] | None
+    ) -> list[tuple[str, str, str, bytes]]:
+        """Return rows as (id, document, metadata_json, embedding_blob).
+
+        Applies document_id filtering when *where* contains a
+        ``document_id`` key (either a plain string or ``{"$in": [...]}``)
+        by extracting the value from the JSON *metadata* column.
+        """
+        base = "SELECT id, document, metadata, embedding FROM chunks"
+        params: list[Any] = []
+
+        if where:
+            document_filter = where.get("document_id")
+            if isinstance(document_filter, dict) and "$in" in document_filter:
+                allowed = document_filter["$in"]
+                placeholders = ",".join("?" for _ in allowed)
+                base += (
+                    f" WHERE json_extract(metadata, '$.document_id') IN ({placeholders})"
+                )
+                params.extend(allowed)
+            elif isinstance(document_filter, str):
+                base += " WHERE json_extract(metadata, '$.document_id') = ?"
+                params.append(document_filter)
+
+        return self._conn.execute(base, params).fetchall()
 
 
 def get_client():
@@ -161,7 +266,7 @@ def get_collection():
     """Return (creating if needed) the main document chunk collection."""
     global _collection
     if _collection is None:
-        _collection = LocalVectorCollection(_store_path())
+        _collection = SQLiteVectorStore(_store_path())
     return _collection
 
 
@@ -190,20 +295,20 @@ def query(
     top_k: int | None = None,
     document_ids: list[str] | None = None,
     score_threshold: float | None = None,
+    hybrid: bool | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Run a semantic search against the collection.
+    Run a search against the collection.
+
+    Supports both dense semantic search and hybrid search (combining dense vector
+    search and BM25 sparse keyword search via Reciprocal Rank Fusion).
 
     Returns a list of dicts: {text, metadata, score} sorted by descending
-    similarity (score is cosine similarity in [-1, 1], higher = more similar).
-
-    If `document_ids` is provided, results are restricted to those documents
-    (per-document / per-collection filtering).
-    If `score_threshold` is provided (or configured globally), results below
-    that similarity score are dropped.
+    relevance score.
     """
     top_k = top_k or settings.top_k
     threshold = settings.similarity_threshold if score_threshold is None else score_threshold
+    use_hybrid = settings.enable_hybrid_search if hybrid is None else hybrid
 
     collection = get_collection()
     if collection.count() == 0:
@@ -211,26 +316,55 @@ def query(
 
     where = {"document_id": {"$in": document_ids}} if document_ids else None
 
+    # Step 1: Dense vector retrieval
+    candidate_k = min(top_k * 3, max(collection.count(), 1)) if use_hybrid else min(top_k, max(collection.count(), 1))
     query_embedding = embed_query(query_text)
     results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=min(top_k, max(collection.count(), 1)),
+        n_results=candidate_k,
         where=where,
-        include=["documents", "metadatas", "distances"],
+        include=["ids", "documents", "metadatas", "distances"],
     )
 
-    hits = []
+    ids = results.get("ids", [[]])[0]
     docs = results.get("documents", [[]])[0]
     metas = results.get("metadatas", [[]])[0]
     dists = results.get("distances", [[]])[0]
 
-    for text, meta, dist in zip(docs, metas, dists):
+    vector_hits: list[dict[str, Any]] = []
+    chunk_map: dict[str, dict[str, Any]] = {}
+
+    for cid, text, meta, dist in zip(ids, docs, metas, dists):
         score = 1.0 - dist
         if score < threshold:
             continue
-        hits.append({"text": text, "metadata": meta, "score": score})
+        hit = {"id": cid, "text": text, "metadata": meta, "score": score}
+        vector_hits.append(hit)
+        chunk_map[cid] = hit
 
-    return hits
+    if not use_hybrid or not vector_hits:
+        return [{"text": h["text"], "metadata": h["metadata"], "score": h["score"]} for h in vector_hits[:top_k]]
+
+    # Step 2: BM25 keyword retrieval over candidates
+    candidate_ids = [h["id"] for h in vector_hits]
+    candidate_texts = [h["text"] for h in vector_hits]
+
+    bm25 = BM25Index()
+    bm25.index(candidate_ids, candidate_texts)
+    bm25_ranked = bm25.score(query_text)
+
+    # If BM25 found keyword matches, fuse rankings via Reciprocal Rank Fusion
+    if bm25_ranked:
+        fused = reciprocal_rank_fusion(
+            vector_results=vector_hits,
+            bm25_results=bm25_ranked,
+            all_chunks_by_id=chunk_map,
+            top_k=top_k,
+        )
+        return [{"text": f["text"], "metadata": f["metadata"], "score": f["score"]} for f in fused]
+
+    # If no keyword matches, preserve dense vector results
+    return [{"text": h["text"], "metadata": h["metadata"], "score": h["score"]} for h in vector_hits[:top_k]]
 
 
 def delete_document(document_id: str) -> int:

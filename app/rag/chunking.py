@@ -1,18 +1,30 @@
 """
-Recursive chunking for parsed document text.
+Recursive and boundary-aware chunking for parsed document text.
 
-Splits text into overlapping chunks, preferring to break on paragraph and
-sentence boundaries before falling back to hard character splits. Each
+Splits text into overlapping chunks, preferring to break on paragraph, sentence,
+and clause boundaries before falling back to word and character splits. Each
 chunk carries metadata (document id, page number, chunk index, etc.) so it
 can be traced back to its source for citations.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 
-# Separators tried in order, from "softest" to "hardest" break points.
-_SEPARATORS = ["\n\n", "\n", ". ", " ", ""]
+# Separators tried in order, from "softest" semantic breaks to "hardest" character splits.
+_SEPARATORS = [
+    "\n\n",
+    "\r\n\r\n",
+    "\n",
+    "? ",
+    "! ",
+    ". ",
+    "; ",
+    ", ",
+    " ",
+    "",
+]
 
 
 @dataclass
@@ -23,34 +35,39 @@ class Chunk:
 
 def _split_text(text: str, chunk_size: int, separators: list[str]) -> list[str]:
     """Recursively split `text` using the given separators until pieces fit chunk_size."""
-    if len(text) <= chunk_size:
-        return [text] if text.strip() else []
+    text_clean = text.strip()
+    if len(text_clean) <= chunk_size:
+        return [text_clean] if text_clean else []
 
     if not separators:
         # Hard fallback: chop at chunk_size boundaries.
-        return [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+        return [text_clean[i:i + chunk_size].strip() for i in range(0, len(text_clean), chunk_size) if text_clean[i:i + chunk_size].strip()]
 
     sep, *rest = separators
     if sep == "":
-        return [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+        return [text_clean[i:i + chunk_size].strip() for i in range(0, len(text_clean), chunk_size) if text_clean[i:i + chunk_size].strip()]
 
-    parts = text.split(sep)
+    parts = text_clean.split(sep)
     pieces: list[str] = []
     current = ""
 
     for part in parts:
-        candidate = current + sep + part if current else part
+        part_str = part.strip()
+        if not part_str:
+            continue
+
+        candidate = (current + sep + part_str) if current else part_str
         if len(candidate) <= chunk_size:
             current = candidate
         else:
             if current:
                 pieces.append(current)
-            if len(part) > chunk_size:
+            if len(part_str) > chunk_size:
                 # Part itself is too big, recurse with the next separator.
-                pieces.extend(_split_text(part, chunk_size, rest))
+                pieces.extend(_split_text(part_str, chunk_size, rest))
                 current = ""
             else:
-                current = part
+                current = part_str
 
     if current:
         pieces.append(current)
@@ -65,11 +82,12 @@ def _add_overlap(pieces: list[str], chunk_size: int, chunk_overlap: int) -> list
 
     overlapped = [pieces[0]]
     for prev, cur in zip(pieces, pieces[1:]):
-        tail = prev[-chunk_overlap:]
+        # Pick the tail from the previous piece
+        tail = prev[-chunk_overlap:].strip()
         merged = (tail + " " + cur).strip()
         # Avoid runaway growth past chunk_size due to overlap.
         if len(merged) > chunk_size + chunk_overlap:
-            merged = merged[-(chunk_size + chunk_overlap):]
+            merged = merged[-(chunk_size + chunk_overlap):].strip()
         overlapped.append(merged)
     return overlapped
 

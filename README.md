@@ -1,31 +1,32 @@
-# RAG MVP
+# RAG Pipeline
 
-Small Retrieval-Augmented Generation app for PDF question answering.
+A production-ready Retrieval-Augmented Generation (RAG) system for document question answering.
 
-Upload a PDF, chunk it, embed it, store it in a local vector store, and ask questions through FastAPI or Streamlit. The project is intentionally lightweight and runs locally on Windows without a native vector-store build step.
+Upload documents (PDF, DOCX, Markdown, Text), chunk them with sentence-aware boundaries, embed them, store them in a persistent SQLite vector database, and perform hybrid search (dense embeddings + BM25 keyword search via Reciprocal Rank Fusion) with grounded Gemini answers.
 
-## What’s included
+## Features
 
-- FastAPI backend with `/docs`, `/health`, `/stats`, and document/chat endpoints
-- Streamlit UI for upload, chat, and search
-- PDF parsing with `pypdf`
-- Recursive chunking with overlap
-- Embeddings via `sentence-transformers`
-- Local persistent vector store with cosine similarity search
-- Gemini answers, with a fallback mode when no API key is configured
-- Pytest coverage for the core pipeline
+- **FastAPI backend** with `/docs`, `/health`, `/stats`, async `/documents` ingestion, `/documents/{id}/status` polling, and `/chat` / `/search` endpoints
+- **Streamlit UI** for async upload, interactive chat, and semantic/hybrid search
+- **Multi-Format Parsers** supporting PDF, DOCX, TXT, Markdown, CSV, JSON, and LOG files
+- **Sentence & Boundary-Aware Chunking** with configurable size and overlap
+- **Hybrid Retrieval** combining dense vector embeddings (`sentence-transformers`) and sparse keyword retrieval (`BM25`) via Reciprocal Rank Fusion (RRF)
+- **Persistent SQLite Vector Store** with batch vectorized NumPy operations (no external C++ build dependencies on Windows)
+- **Non-blocking Async Ingestion** using FastAPI background tasks and status polling
+- **Gemini LLM answers** with automated citations and grounded extractive fallback when running offline or without an API key
+- **Full Pytest Test Suite** (44 tests) covering parsers, chunking, BM25, embeddings, vector store, pipeline, and API flows
 
 ## Setup
 
 ```powershell
-cd c:\Users\tsaty\Downloads\rag_mvp\rag_mvp
-py -3.13 -m venv .venv
+cd c:\Users\tsaty\Downloads\RAG\RAG-Pipeline
+py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-If PowerShell blocks activation:
+If PowerShell blocks script execution:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process RemoteSigned
@@ -37,79 +38,51 @@ Optional environment file:
 Copy-Item .env.example .env
 ```
 
-Add `GEMINI_API_KEY` to `.env` if you want generated answers.
+Add your `GEMINI_API_KEY` to `.env` to enable generated answers.
 
 ## Run
 
-Start the backend:
+Start the FastAPI backend:
 
 ```powershell
 python -m uvicorn app.main:app --reload --port 8000
 ```
 
-Open the API docs at `http://127.0.0.1:8000/docs`.
+Open interactive API docs at `http://127.0.0.1:8000/docs`.
 
-Start the UI in another terminal:
+Start the Streamlit UI in another terminal:
 
 ```powershell
 streamlit run streamlit_app.py
 ```
 
-Open the UI at `http://localhost:8501`.
+Open the UI in your browser at `http://localhost:8501`.
 
 ## Tests
 
+Run the full pytest suite:
+
 ```powershell
-python -m pytest -q
+python -m pytest -v
 ```
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/documents/upload` | Upload and index a PDF |
+| `POST` | `/documents/upload` | Upload and asynchronously index a document (PDF, DOCX, TXT, MD) |
+| `GET` | `/documents/{id}/status`| Poll background ingestion status (pending, processing, completed, failed) |
 | `GET` | `/documents` | List indexed documents |
-| `DELETE` | `/documents/{id}` | Remove a document |
-| `POST` | `/chat` | Ask a grounded question |
-| `POST` | `/search` | Search stored chunks |
+| `DELETE` | `/documents/{id}` | Remove a document and all its chunks |
+| `POST` | `/chat` | Ask a grounded question with history and citation support |
+| `POST` | `/search` | Hybrid search (dense vector + BM25) across stored chunks |
 | `GET` | `/health` | Health check |
-| `GET` | `/stats` | Store and model stats |
-
-Example:
-
-```powershell
-curl -X POST http://127.0.0.1:8000/documents/upload -F "file=@policy.pdf;type=application/pdf"
-```
+| `GET` | `/stats` | Vector store and model statistics |
 
 ## How it works
 
-1. The PDF is parsed page by page.
-2. Text is split into overlapping chunks.
-3. Each chunk is embedded and written to `chroma_data/` as JSON.
-4. Queries retrieve the most similar chunks by cosine similarity.
-5. The LLM answers from retrieved context, or the app falls back to a grounded extractive response if Gemini is not configured.
-
-## Project layout
-
-```text
-rag_mvp/
-├── app/
-│   ├── api/
-│   ├── rag/
-│   ├── main.py
-│   ├── config.py
-│   ├── models.py
-│   └── ...
-├── streamlit_app.py
-├── tests/
-├── uploaded_docs/
-├── chroma_data/
-└── requirements.txt
-```
-
-## Notes
-
-- `uploaded_docs/` and `chroma_data/` are created automatically.
-- If the embedding model can’t be downloaded, the app falls back to a deterministic local embedder.
-- The root URL redirects to `/docs`.
-
+1. Documents (PDF, Word DOCX, Markdown, Text) are parsed into logical pages and sections.
+2. Text is split into overlapping chunks respecting sentence, paragraph, and punctuation boundaries.
+3. Chunks are embedded and stored in an atomic SQLite database.
+4. Queries run **Hybrid Retrieval**: dense vectors fetch semantic candidates, and BM25 scores keyword matches; the rankings are fused using Reciprocal Rank Fusion (RRF).
+5. The LLM generates grounded answers with inline citations `[1]`, `[2]`, or falls back to an extractive response if Gemini is not configured.

@@ -73,6 +73,22 @@ class SearchResponse(BaseModel):
     results: list[SearchHit]
 
 
+class IngestionTask(BaseModel):
+    document_id: str
+    filename: str
+    status: str  # pending, processing, completed, failed
+    created_at: str
+    completed_at: str | None = None
+    error: str | None = None
+    result: DocumentSummary | None = None
+
+
+class UploadAcceptedResponse(BaseModel):
+    status: str  # "accepted"
+    document_id: str
+    message: str
+
+
 class CollectionStats(BaseModel):
     collection_name: str
     total_chunks: int

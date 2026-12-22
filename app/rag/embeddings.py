@@ -17,6 +17,7 @@ sentence-transformers model is used automatically.
 
 import hashlib
 import logging
+import threading
 import time
 from functools import lru_cache
 
@@ -31,10 +32,11 @@ logger = logging.getLogger(__name__)
 _FALLBACK_DIM = 384
 
 _using_fallback = False
+_load_lock = threading.Lock()
 
 
 @lru_cache(maxsize=1)
-def get_embedding_model():
+def _load_embedding_model():
     """
     Load and return the sentence-transformers model, or None if it can't be
     loaded (network unavailable) -- in which case the offline fallback is used.
@@ -58,6 +60,17 @@ def get_embedding_model():
             settings.embedding_model_name,
         )
         return None
+
+
+def get_embedding_model():
+    """
+    Return the shared embedding model (see `_load_embedding_model`).
+
+    The lock matters: lru_cache alone lets concurrent first calls each load the
+    model, and a load that fails that way switches the app to the fallback.
+    """
+    with _load_lock:
+        return _load_embedding_model()
 
 
 def _hashing_embed(texts: list[str]) -> list[list[float]]:

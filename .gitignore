@@ -7,3 +7,7 @@ uploaded_docs/*.pdf
 *.egg-info/
 .venv/
 venv/
+
+# SciFact data for evaluate.py
+data/
+data.tar.gz

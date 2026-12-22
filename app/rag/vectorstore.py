@@ -60,6 +60,7 @@ class SQLiteVectorStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
+        self._bm25_cache: tuple[frozenset[str], BM25Index] | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -131,6 +132,7 @@ class SQLiteVectorStore:
                     (str(record_id), document, meta_json, emb_blob),
                 )
             self._conn.commit()
+            self._bm25_cache = None
 
     def count(self) -> int:
         with self._lock:
@@ -166,6 +168,17 @@ class SQLiteVectorStore:
                 [str(i) for i in ids],
             )
             self._conn.commit()
+            self._bm25_cache = None
+
+    def bm25_index(self, texts_by_id: dict[str, str]) -> BM25Index:
+        """Return a BM25 index over these chunks, reusing the last one if the IDs match."""
+        key = frozenset(texts_by_id)
+        with self._lock:
+            if self._bm25_cache is None or self._bm25_cache[0] != key:
+                index = BM25Index()
+                index.index(list(texts_by_id), list(texts_by_id.values()))
+                self._bm25_cache = (key, index)
+            return self._bm25_cache[1]
 
     def query(
         self,
@@ -301,7 +314,9 @@ def query(
     Run a search against the collection.
 
     Supports both dense semantic search and hybrid search (combining dense vector
-    search and BM25 sparse keyword search via Reciprocal Rank Fusion).
+    search and BM25 sparse keyword search via Reciprocal Rank Fusion). In hybrid
+    mode each method ranks every chunk in scope and contributes its own top
+    candidates, so a keyword match is found even if dense search ranks it low.
 
     Returns a list of dicts: {text, metadata, score} sorted by descending
     relevance score.
@@ -317,11 +332,12 @@ def query(
     where = {"document_id": {"$in": document_ids}} if document_ids else None
 
     # Step 1: Dense vector retrieval
-    candidate_k = min(top_k * 3, max(collection.count(), 1)) if use_hybrid else min(top_k, max(collection.count(), 1))
+    candidate_k = top_k * 3
     query_embedding = embed_query(query_text)
     results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=candidate_k,
+        # BM25 needs every chunk in scope, not just the dense candidates.
+        n_results=collection.count() if use_hybrid else min(top_k, collection.count()),
         where=where,
         include=["ids", "documents", "metadatas", "distances"],
     )
@@ -331,34 +347,32 @@ def query(
     metas = results.get("metadatas", [[]])[0]
     dists = results.get("distances", [[]])[0]
 
-    vector_hits: list[dict[str, Any]] = []
-    chunk_map: dict[str, dict[str, Any]] = {}
+    eligible: list[dict[str, Any]] = []  # sorted by descending cosine similarity
 
     for cid, text, meta, dist in zip(ids, docs, metas, dists):
         score = 1.0 - dist
         if score < threshold:
             continue
-        hit = {"id": cid, "text": text, "metadata": meta, "score": score}
-        vector_hits.append(hit)
-        chunk_map[cid] = hit
+        eligible.append({"id": cid, "text": text, "metadata": meta, "score": score})
+
+    vector_hits = eligible[:candidate_k]
 
     if not use_hybrid or not vector_hits:
         return [{"text": h["text"], "metadata": h["metadata"], "score": h["score"]} for h in vector_hits[:top_k]]
 
-    # Step 2: BM25 keyword retrieval over candidates
-    candidate_ids = [h["id"] for h in vector_hits]
-    candidate_texts = [h["text"] for h in vector_hits]
-
-    bm25 = BM25Index()
-    bm25.index(candidate_ids, candidate_texts)
-    bm25_ranked = bm25.score(query_text)
+    # Step 2: BM25 keyword retrieval over all chunks in scope. The index covers
+    # chunks below the similarity floor too, so that it can be reused between
+    # queries; those chunks are dropped from the ranking.
+    eligible_by_id = {h["id"]: h for h in eligible}
+    bm25 = collection.bm25_index(dict(zip(ids, docs)))
+    bm25_ranked = [pair for pair in bm25.score(query_text) if pair[1] in eligible_by_id][:candidate_k]
 
     # If BM25 found keyword matches, fuse rankings via Reciprocal Rank Fusion
     if bm25_ranked:
         fused = reciprocal_rank_fusion(
             vector_results=vector_hits,
             bm25_results=bm25_ranked,
-            all_chunks_by_id=chunk_map,
+            all_chunks_by_id=eligible_by_id,
             top_k=top_k,
         )
         return [{"text": f["text"], "metadata": f["metadata"], "score": f["score"]} for f in fused]

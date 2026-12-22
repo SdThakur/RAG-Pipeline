@@ -122,7 +122,15 @@ Retrieval measured on the [SciFact](https://github.com/allenai/scifact) dev set:
 - Hybrid search scored higher than dense search alone, at about twice the query time.
 - Letting BM25 rank every chunk, rather than only re-rank the dense candidates, did not improve this benchmark (hit rate 0.899 to 0.883, MRR@10 0.826 to 0.815). It was changed so that exact-term matches are not lost, which SciFact does not measure separately.
 
-The evaluation script is not included in this repository.
+To reproduce the Dense and Hybrid rows, download the data and run [`evaluate.py`](evaluate.py):
+
+```bash
+curl -LO https://scifact.s3-us-west-2.amazonaws.com/release/latest/data.tar.gz
+tar -xzf data.tar.gz
+python evaluate.py data
+```
+
+It builds its own temporary index, so your documents are not touched. Times depend on your machine.
 
 ## Tests
 
@@ -130,13 +138,12 @@ The evaluation script is not included in this repository.
 python -m pytest
 ```
 
-46 tests cover the parsers, chunking, BM25, embeddings, vector store, pipeline and API.
+47 tests cover the parsers, chunking, BM25, embeddings, vector store, pipeline and API.
 
 ## Limitations
 
 - No authentication, and CORS allows any origin. Do not expose the backend to untrusted networks.
 - Ingestion status is kept in memory and is lost when the backend restarts.
 - Every query scores every chunk, so it slows down as the collection grows.
-- If two requests load the embedding model at the same moment, the app can switch to the fallback embedder. Opening `/stats` once after startup, before uploading, avoids this.
 - Chunk overlap is cut by character count, so it can start in the middle of a word.
 - Scanned or image-only PDFs are not supported (no OCR).
